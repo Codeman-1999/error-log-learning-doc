@@ -1,0 +1,7 @@
+interface:
+  display_name: "Error Log Learning Document"
+  short_description: "生成有证据支撑的中文排障文档，统一图示、代码前后对照和验证边界"
+  default_prompt: "使用 $error-log-learning-doc，按默认图文排版规范将日志、源码差异和调试证据整理为中文排障文档，包含 Mermaid 图、修改前后代码及验证边界。"
+
+policy:
+  allow_implicit_invocation: true
