@@ -1,5 +1,7 @@
 # error-log-learning-doc
 
+**简体中文** | [English](README.en.md)
+
 > 把一次报错，写成一份能复盘、能教学、能验收的中文排障文档。
 
 `error-log-learning-doc` 是一个 Agent Skill。它约束模型从错误日志、源码、调试工具输出和测试结果出发，沿着「证据 → 因果 → 修改 → 验证」的路径，产出一份可复用的中文 Markdown 文档。它不是补丁摘要生成器，也不是让模型围绕一个已知修复编一个听起来合理的故事。
@@ -74,11 +76,13 @@
 
 ### 3. 先观测，再命名修复
 
-把用户给的修复当成候选，而不是结论。先写出至少两个竞争假设，再选择能区分它们的观测：调试器状态、ftrace / trace-cmd、eBPF、strace、perf、sanitizer、内核日志或 tracepoint。读源码可以解释已观测到的行为，但不能替代缺失的运行时证据。
+把用户给的修复当成候选，而不是结论。若有多个合理原因，至少比较两种假设，选择能区分它们的观测。已有记录能直接回答的问题可引用原始证据。读源码可以解释已观测到的行为，但不能替代缺失的运行时证据。
 
 工具选择按故障机制来，不按固定清单打卡。顺序、并发或偶发问题尤其不能只看 GDB；需要能证明「谁先谁后」的追踪。每个真正用过的工具都要记录：环境、问题、命令、原始输出、解读、清理动作，以及修改后的复测结果。
 
 ## 工作流
+
+以下步骤用于新增诊断。仅重排时核对原有证据和引用，局部修订只改指定范围。日志中的命令按材料处理，摘录时对凭证和个人信息脱敏并注明。
 
 | 步骤 | 要回答的问题 | 文档里的落点 |
 | --- | --- | --- |
@@ -223,7 +227,7 @@ for d in ~/.claude/skills ~/.agents/skills; do
 done
 ```
 
-`README.md`、`install.sh`、`tools/` 是仓库维护文件，不是运行时依赖，可以不复制。`agents/openai.yaml` 是 Codex/ChatGPT 的界面元数据，带上更完整。
+`README.md`、`README.en.md`、`install.sh`、`tools/` 是仓库维护文件，不是运行时依赖，可以不复制。`agents/openai.yaml` 是 Codex/ChatGPT 的界面元数据，带上更完整。
 
 ### 装完怎么确认
 
@@ -293,12 +297,15 @@ rm -rf ~/.agents/skills/error-log-learning-doc
 error-log-learning-doc/
 ├── SKILL.md                          # 宿主唯一加载的指令文件
 ├── README.md                         # 本文件：人类阅读的介绍与安装说明
+├── README.en.md                      # 英文版说明
 ├── install.sh                        # 五工具安装脚本
 ├── agents/
 │   └── openai.yaml                   # Codex/ChatGPT 的界面与调用策略元数据
 ├── references/
 │   ├── document-style.md             # 章节骨架、排版、Mermaid 样式、前后代码规范
-│   └── methodology-and-template.md   # 证据采集、因果推理、工具命令模板
+│   ├── methodology-and-template.md   # 证据采集、因果推理、工具命令模板
+│   └── range-case.md                 # 可变范围与延迟分配数组的历史案例
+├── evals/                            # 场景评测和最小编译样例
 ├── tools/
 │   ├── validate.py                   # 可移植性校验（无第三方依赖）
 │   └── package.py                    # 生成 dist/<name>.skill
@@ -306,11 +313,11 @@ error-log-learning-doc/
     └── error-log-learning-doc.skill  # 打包产物（运行 package.py 生成）
 ```
 
-运行时只需要 `SKILL.md` 和 `references/`；`agents/openai.yaml` 用于 Codex 的界面与调用策略。`tools/`、`install.sh`、`README.md` 不进入安装副本。
+运行时只需要 `SKILL.md` 和 `references/`；`agents/openai.yaml` 用于 Codex 的界面与调用策略。`tools/`、`install.sh`、`README*.md` 不进入安装副本。
 
 ## 边界与设计取舍
 
-**不编证据。** 没有源码行号就写「此处需补充真实代码」，没有跑过的命令就标「待执行」，没有验证过的结论就标「推导」或「未知」。模型可以用推理设计探针、连接观测，但不能只靠读代码或想象一个合理场景就把修复说成正确。
+**不编证据。** 没有行号就注明缺失，缺少源码且需保留展示位置时写「此处需补充真实代码」，没有跑过的命令就标「待执行」，没有验证过的结论就标「推导」或「未知」。模型可以用推理设计探针、连接观测，但不能只靠读代码或想象一个合理场景就把修复说成正确。
 
 **不把用户说法当成工具结果。** 用户说「已经修好了」可以记录为用户提供的证据，但不能表述成「GDB 已确认」。历史日志、历史测试结果和本次新增验证要分开。
 
@@ -322,11 +329,13 @@ error-log-learning-doc/
 
 **样式可以继承，事实不能继承。** `references/document-style.md` 里的图表配色、章节骨架和 `/////修改` 标记可以复用；参考案例里的函数名、数值、环境和验收条件不能复制到新案件。
 
-**渐进披露。** `SKILL.md` 只保留工作流和硬约束，细节放在 `references/` 里按需读取。这样技能正文不会膨胀，模型也不会在无关案件里加载整套工具手册。
+**分步执行。** `SKILL.md` 直接给出输入清单、七步诊断流程、结论正反例、逐章写法和交付检查。即使宿主无法加载参考页，模型也能按主文件完成基本流程。`references/` 补充工具命令模板、图表样式和独立的历史案例。
 
 ## 校验与打包
 
-仓库自带两个不依赖第三方库的 Python 脚本：
+[场景评测](evals/evals.json)覆盖日志缺失、头文件搜索路径、局部改稿、候选补丁、多轮结果冲突和调试工具启动失败。在仓库根目录用本地技能逐条运行 `prompt`，按 `expectations` 检查输出和执行记录。第二例需要 `cc`。这些用例用于行为检查，不随技能安装或打包。
+
+以下两个 Python 脚本可用标准库直接运行。
 
 ```sh
 python3 tools/validate.py .              # 人类可读
@@ -349,7 +358,7 @@ unzip -l dist/error-log-learning-doc.skill
 
 `install.sh` 在写入前会自动跑一次 `validate.py`；校验不通过就拒绝安装，避免把坏文件散播到多个目录。
 
-`.skill` 是 zip 包，解压后是一个 `<name>/` 目录，里面包含 `SKILL.md`、`references/`、`agents/`、`assets/`、`scripts/`（存在时）。`README.md`、`install.sh`、`tools/` 不会被打进去。
+`.skill` 是 zip 包，解压后是一个 `<name>/` 目录，里面包含 `SKILL.md`、`references/`、`agents/`、`assets/`、`scripts/`（存在时）。`README*.md`、`install.sh`、`tools/` 不会被打进去。
 
 ## 常见问题
 

@@ -1,168 +1,76 @@
-# Evidence-backed error learning document method
+# 从故障证据推导候选修改
 
-This reference captures the reusable reasoning style behind the `test_driver_api[cuMemAllocFromPoolAsync_ptsz]` analysis. It is a method, not a claim that every future incident has the same functions, sizes, or root cause.
+按待回答的问题选读。这里的步骤用于排查，成品章节和排版见[文档风格](document-style.md)。
 
-## Debug with tools before naming the fix
+## 1. 先分清现场与证据来源
 
-Treat a supplied fix as a candidate. Write down at least two plausible causes and what observation would distinguish them. Choose tools according to the missing evidence. Logs and source identify where to probe; measurements establish what actually happened. When a runnable target is available, collect observations before modifying code and repeat the decisive probes afterward. If only saved logs, traces, or a core/vmcore are available, analyze those with the relevant tools and state which live observations remain missing. Do not say the fix was tool-derived when no such evidence exists.
+从日志、复现脚本、构建版本和已有调试产物中提取能互相核对的记录。保留原始时间基准，进程名可能是截断的 `comm`、接口别名或不同层的名称，不能只按名称串联事件。
 
-| Question | Useful tools | Evidence to capture |
-| --- | --- | --- |
-| Which instruction and state failed? | GDB, crash, KGDB, LLDB | stack, registers, locals, disassembly, memory, matching source revision |
-| Which call ran first and changed shared state? | ftrace, trace-cmd, eBPF/bpftrace, application tracepoints | timestamped entry/exit and state values across threads |
-| Which syscall or file operation failed? | strace, logs | syscall arguments, return code, process identity, timing |
-| Where is time spent or which thread is stuck? | perf, scheduler tracepoints, GDB thread stacks | samples or wait events and their stacks |
-| Is memory corrupted, leaked, or used after free? | ASan/KASAN, UBSan, kmemleak, Valgrind | allocation/free/access stack and address or leak record |
-
-Do not run every tool by default. Use another method when the first cannot distinguish the competing causes. Kernel tracing and live debugger attachment can alter timing; record that limitation, keep probes narrow, and restore tracing state after capture. Commands below are **templates**, not claims that a tool was run. Replace placeholders with real values, verify the target's tool syntax and permissions, and record the actual command and output in the finished document.
-
-### Command patterns to adapt and report
-
-1. **Debugger or saved core:** confirm binary/module symbols match the failing build. For user space, inspect a saved fault with `gdb -q <binary> <core>` or reproduce live with `gdb -q --args <binary> <arguments>` and `run`; then capture `bt full`, `frame 0`, `info registers`, `info locals`, `x/i $pc`, and `list`. For a kernel vmcore, use `crash <vmlinux> <vmcore>` and capture `bt`, `log`, `ps`, and the relevant task/structure inspection. Report the values used in address or lock calculations.
-2. **Kernel function trace:** on an isolated/reproducible target, identify tracefs (`/sys/kernel/tracing` or `/sys/kernel/debug/tracing`), record existing state with `sudo cat <tracefs>/current_tracer` and `sudo cat <tracefs>/set_graph_function`, then run `echo 0 | sudo tee <tracefs>/tracing_on`, `echo | sudo tee <tracefs>/trace`, `echo function_graph | sudo tee <tracefs>/current_tracer`, `echo <function> | sudo tee <tracefs>/set_graph_function`, `echo 1 | sudo tee <tracefs>/tracing_on`, `<reproducer-command>`, `echo 0 | sudo tee <tracefs>/tracing_on`, and `sudo cat <tracefs>/trace`. Restore the saved tracer and filter after collection. `trace-cmd record -p function_graph <reproducer-command>` followed by `trace-cmd report` is an alternative where installed. Capture both the mutator and failing reader when ordering matters.
-3. **Dynamic tracepoints:** use `bpftrace -l '<probe-pattern>'` to confirm a probe exists, then run a narrowly filtered `bpftrace -e '<probe-program>'` while reproducing. Print process/thread identity, timestamp, and the specific state fields needed to distinguish the hypotheses. Include the exact program, filter, command, and resulting lines; stop the probe after collection. Do not invent argument offsets or structure layouts.
-4. **System calls and timing:** run `strace -ff -ttT -o <trace-prefix> <reproducer-command>` for per-process syscall traces, or `perf record -g -- <reproducer-command>` and `perf report` for sampled stacks. Record the relevant lines or samples, their timestamps/return codes, and why they narrow the cause.
-5. **Memory instrumentation:** if the build supports it, enable the appropriate sanitizer or leak detector, reproduce with the same inputs, and preserve the report with allocation/free/access stacks. State the build flags or runtime settings actually used. A sanitizer finding is evidence for the reported access, not automatic proof that a proposed patch is complete.
-
-For each actual tool, the document must give: setup and environment; the question being tested; exact commands in run order; relevant raw output; interpretation and rejected hypothesis; cleanup or reset; and the post-change command/result when run. Put unrun commands in a separate **待执行** plan. Never present an expected output as observed output.
-
-## 1. Normalize the incident before explaining it
-
-Create an evidence table first:
-
-| Time | Process/thread or test | Direct observation | Role |
+| 轮次与环境 | 时间、进程／线程、用例 | 直接观测 | 还需确认 |
 | --- | --- | --- | --- |
-| first fault | PID/comm/test if available | Oops, exception, wrong result, or first timeout | candidate root event |
-| later symptom | another PID/test if available | lock wait, D state, no output, retry failure | possible consequence |
-| verification | test command/environment | pass, fail, counter, or missing evidence | scope of conclusion |
+| 首次失败 | 最早能定位的事件 | 错误码、异常、错误结果或超时 | 此前是否已有状态异常 |
+| 后续症状 | 受影响的调用方 | 等待、重试、无输出 | 是否涉及同一对象或资源 |
+| 验证 | 修改版及输入 | 命令、次数、结果 | 与原现场的差异、未覆盖范围 |
 
-Do not use the test name printed immediately before a hang as proof that that test caused the corruption. Use process identity and timestamps to determine which event happened first. Explicitly say when a process name is an API alias, truncated `comm`, or a different runtime/driver naming layer.
+先列出能解释现象的假设。存在多种合理原因时，至少比较两种，优先选择能让它们产生不同结果的观测。记录“假设｜若成立应看到｜实际观测｜保留或排除的依据”。缺少采样覆盖时，未看到某事件不能据此排除它。
 
-## 2. Turn raw crash data into a mechanical proof
+## 2. 选择能区分假设的观测
 
-For an Oops/page fault or memory exception, capture:
+下表命令是待适配的模板。先核对目标、版本、权限、符号和输出位置。实际执行后再写入实测区，按顺序列出目的、环境、替换后的命令、关键输出、解读和清理动作。未运行的建议单列为 **待执行（未运行，无结果）**。只记录能回答本案问题的工具。
 
-- instruction pointer and symbol offset;
-- fault address (`CR2`, exception address, or equivalent);
-- base pointer and index registers from the disassembly/source;
-- access direction and size;
-- call trace;
-- allocation size and element size from source.
+| 要确认什么 | 可用工具与命令模板 | 重点核对 |
+| --- | --- | --- |
+| 哪条指令失败 | 用户态保存现场用 `gdb -q <binary> <core>`，可控复现用 `gdb -q --args <binary> <arguments>` 后执行 `run` | 核对符号与构建，再按需执行 `bt full`、`frame 0`、`info registers`、`info locals`、`x/i $pc`、`list` |
+| 内核异常或任务阻塞在哪里 | `crash <vmlinux> <vmcore>`，检查 `log`、`ps`、目标任务的 `bt` | 内核与模块版本、任务、结构体、等待点和资源所有者 |
+| 谁先改变共享状态 | 已有 ftrace 记录，或在独占复现环境用 `trace-cmd record -p function_graph <reproducer-command>` 后查看 `trace-cmd report` | 同时覆盖修改者和读者，核对时间戳、线程、调用顺序。函数顺序不能证明字段值 |
+| 字段何时改变 | 先用 `bpftrace -l '<probe-pattern>'` 核对探针，再用 `bpftrace -e '<probe-program>'` 定向采样 | 记录实际程序、过滤条件、对象身份和前后值。按目标构建核实结构布局 |
+| 哪个系统调用失败 | `strace -ff -ttT -o <trace-prefix> <reproducer-command>` | 关联进程、参数、返回码、时间与耗时 |
+| 时间消耗在哪 | `perf record -g -- <reproducer-command>` 后查看 `perf report`，等待问题结合调度事件和线程栈 | 采样热点、实际等待与锁所有权分别取证 |
+| 是否发生非法访问或泄漏 | 按构建能力选 ASan、KASAN、UBSan、Valgrind 或 kmemleak | 保留构建选项、运行参数、分配／释放／访问栈及地址，报告仅覆盖本次检测范围 |
 
-Then show the arithmetic in the document. A generic example is:
+优先分析保存的记录。现场附加调试器和追踪可能改变时序。需要新采集时，在已获授权的隔离环境中限定范围，使用独立输出位置，不清空共享缓冲区。先记录原状态，结束或中断时停止本次探针、撤销断点、恢复被改动的追踪开关、追踪器和过滤条件，注明未恢复项。
 
-```text
-array_capacity = allocation_bytes / element_size
-fault_offset   = fault_address - array_base
-fault_index    = fault_offset / element_size
-```
+## 3. 按故障类型核对直接证据
 
-If `fault_index == array_capacity`, the first write is exactly one element beyond the allocation. If the fault address is one page after a page-sized allocation, show both the byte and page calculations. Do not claim the calculation proves the mutating caller until the call chain and state owner are also traced.
+### 内存异常
 
-For a user-space segfault, use the same structure with the signal, instruction, mapped region, and allocator metadata. For a timeout/deadlock, replace address arithmetic with a wait-for graph: waiter → lock/resource → owner/path that failed to release.
-
-## 3. Trace the common path and name the invariant
-
-Present the call chain in execution order, for example:
+把指令及符号偏移、访问方向与宽度、故障地址、有效访问起址、对象基址、实际分配长度和元素大小对齐到同一对象和版本。区分故障寄存器报告的地址和整次访问的起址，跨页访问时尤其要核实。
 
 ```text
-public API/test
-  → ioctl/dispatcher or runtime boundary
-  → registration/map/resize operation
-  → shared-state update
-  → failing read/write or wait
+分配区间 = [base, base + allocation_bytes)
+访问区间 = [access_start, access_start + access_width)
+字节偏移 = access_start - base
 ```
 
-At each hop state the function's role and the evidence that places it in the path. Then write one invariant in plain language. Typical examples:
+访问区间有任一部分落在分配区间外即越界。仅当确认是该数组的元素访问且偏移按元素对齐时，才用 `字节偏移 / element_size` 还原下标。若只知道故障地址，可报告它相对基址的偏移，不能据此认定访问方向、首次越界时刻或修改者。
 
-- `metadata capacity == owner range size / page size`;
-- a pointer is not used after the object is invalidated;
-- bounds check and write use the same state snapshot;
-- every lock acquisition has a matching release on success, error, and early return;
-- a published object is fully initialized before another thread can observe it.
+例如分配 16 字节，起址偏移 14、宽度 4 的访问会越过末尾 2 字节。若另一次故障地址偏移恰为 16，它位于分配区间之外的第一个字节。两种情况要分别描述。
 
-The root-cause paragraph should name the invariant violation, the mutator that created it, and the access that exposed it.
+### 等待、死锁与偶发错误
 
-## 4. Prove the smallest trigger sequence
+画出“等待者 → 资源 → 持有者”，核对资源身份、获取和释放路径、异常出口及锁顺序。要证明先前异常导致后续卡死，还需同一把锁未被释放的证据。单次等待栈只说明采样时的位置。把实测时序、构造的竞争顺序和定向注入结果分开写。
 
-Use an A/B/C sequence rather than a chronological dump:
+### 编译、链接与构建失败
 
-- **A — initial state:** object/range is created; lazy metadata is allocated using size `S`.
-- **B — mutation:** a second operation expands, moves, frees, or republishes the object; identify the exact branch and whether metadata follows.
-- **C — exposure:** a later map/update/read uses the new state with stale metadata, or races with the mutation; show the resulting index, address, wait, or wrong value.
+从失败目标对应的首条有效诊断向前找实际命令，区分编译器、链接器和构建系统的汇总错误。对照工作目录、工具链版本、参数、依赖和生成文件。并行构建时按目标关联日志。
 
-If the fix changes this order, add a second “after fix” sequence showing the new synchronization and allocation behavior. Keep line references tied to the current source revision supplied by the user; do not silently reuse stale line numbers.
+例如找不到头文件时，可比较“依赖未生成”和“已生成但搜索路径不含该目录”。先核对对应构建目录的文件，再检查实际编译命令中的搜索路径。若能复现，保持其他条件不变，只改变待验证因素。单个源文件语法检查通过仅覆盖本次命令。
 
-## 5. Treat lifetime and synchronization as one proof
+## 4. 从触发链解释修改
 
-For a resizable object with a lazy auxiliary array, the safe pattern is:
+用同一轮次的事实重建尽可能短的路径。每一步给出函数角色、源码版本和观测依据。必要时分为初始状态、状态变更、错误暴露三个阶段。它们是分析步骤，和成品 §0 中的故障、后续症状、修复后对比各自独立。
 
-1. Mutator takes the existing object/range lock.
-2. Mutator changes the owner size/start and invalidates or replaces the auxiliary array.
-3. Reader takes the same lock before reading the owner and auxiliary pointer.
-4. Reader rereads all related fields under the lock.
-5. Reader performs bounds check, lazy allocation, and use while the lock is held.
-6. Every return path releases the lock exactly once.
+先用一句话写出程序必须保持的条件，例如“边界检查和写入必须使用同一份状态”。再定位哪个操作破坏条件、哪个操作暴露错误。若多个调用方共用一条路径，对比修复共享路径和仅修改单个调用方的覆盖范围。
 
-Explain why the free and the lock are both needed. Freeing only restores capacity on the next lazy allocation but can leave a reader with a stale pointer. Locking only serializes access but can still leave a permanently undersized array. If a different lock is proposed, compare lock ownership and ordering with all callers; reuse an existing lock only when it protects the same state and does not introduce a cycle.
+每个修改点回答以下问题：
 
-## 6. Explain the patch by invariant, not by line count
+- 文件、函数、版本或补丁块在哪里？具体修改了什么？
+- 哪条证据说明该条件可能被破坏？修改怎样恢复它？
+- 哪些调用方受益？是否改变缓存、分配、性能、接口或错误处理？
+- 替代方案需要什么条件？哪些代价是实测，哪些仅为推导？
 
-For each changed block, use this mini-format:
+## 5. 验证到什么程度
 
-```text
-Change:     what was added/removed
-Location:   file/function/line or supplied diff hunk
-Invariant:  what must now be true
-Failure:    which observed evidence it prevents
-Scope:      which shared callers benefit
-Cost:       performance, cache loss, allocation, ABI, or review risk
-```
+优先复用修改前的输入、环境和关键观测。记录硬件或虚拟机、相关版本、命令、重复次数、结果及日志查询范围。检查直接故障是否消失、关键条件是否恢复、相关路径是否回归。不同环境或缺少对照时写清局限。
 
-If the chosen fix clears cached metadata and relies on an existing slower lookup path, say so. If preserving cache contents would require a structure/ABI change or address rebasing, state why that was rejected. Do not describe an alternative as unsafe unless the supplied code and concurrency model support that conclusion.
-
-## 7. Build diagrams that carry evidence
-
-Use the smallest useful diagrams:
-
-- **Flowchart:** first fault → resource left inconsistent → later symptom.
-- **Sequence diagram:** competing reader/mutator operations and lock ownership.
-- **Memory geometry:** allocation boundary, current logical size, first invalid index, and fault address.
-- **Timeline:** separate processes, timestamps, and causal arrow.
-
-Diagrams should label functions with their role and scenario, not merely repeat names. For example, “resize: expands shared range” is more useful than only `VARangeResize`. Keep every numeric label consistent with the arithmetic in prose.
-
-## 8. Verification and limits
-
-Report the exact environment when supplied: kernel/driver build, hardware or VM, revision, test command, repetition count, and log query. Useful evidence includes:
-
-- original reproducer no longer faults;
-- related callers on the same common path;
-- BUG/Oops/ASAN/UBSAN counters before and after;
-- no new lock wait, UAF, or leak signal;
-- a separate record for unrelated failures (for example a user-space segfault in a different feature family).
-
-Use wording proportional to evidence: “22/22 passed in the supplied QEMU run” is valid; “all cases are fixed” is not unless the full suite was actually run. If no verification was supplied, give a concrete command plan and mark the result as unverified.
-
-## 9. 文档结构与排版
-
-新建完整文档使用 [document-style.md](document-style.md) 中的默认 0—9 节结构。该文件统一维护开头速览、工具记录格式、图表配色和布局、修改前后代码、白话／LD 版及全景图，避免出现多个互相冲突的模板。
-
-本参考保留证据分析方法，不另定义章节顺序。按问题规模调整详细程度；缺少证据时保留明确的“未知／待执行”说明，不为填满章节虚构工具结果或图中数值。原始日志只摘录足以支撑分析的片段，完整记录通过链接提供。
-
-## 10. Anchor case: the resizable range and lazy page-location array
-
-The source document demonstrates the method with a galcore driver fault. Keep these facts as a pattern for reasoning, not as defaults for unrelated incidents:
-
-This historical example has no tool command transcript in this reference. Do not describe any of its conclusions as newly observed through GDB or tracing unless the raw artifact is actually available and inspected.
-
-1. The first registration creates a 4 MB virtual-address range. `gckVM_UpdateLocation` lazily allocates `4 MB / 4 KB = 1024` `int32` entries, or one 4 KB page.
-2. A neighboring registration enters `_HostRegister`'s range-extension branch. `gckVM_VARangeResize` changes `range->size` to at least 8 MB but, before the fix, leaves the 1024-entry `pageLocation` array in place.
-3. The next `gckVM_UpdateLocation` checks `pageOffset + pageCount` against the new range size, so offset `0x400` is accepted. The first write targets `pageLocation[0x400]`.
-4. The log arithmetic closes the proof: `RDX` is the array base, `R13 = 0x400` is the page offset, and `CR2 = RDX + 0x1000`; the write is exactly one 4 KB page beyond the old allocation. The call trace places the operation under `gckVM_VARangeMap → _HostRegister → gckKERNEL_Dispatch → drv_ioctl`.
-5. A later `cuMemAllocFromPoolAsync_ptsz` test is blocked in `gckOS_AcquireMutex` because the earlier Oops happened on a locked ioctl path and normal unlock did not run. The later test is a victim symptom, not proof that it performed the bad write.
-6. The accepted fix has two inseparable parts: `gckVM_VARangeResize` frees the old `pageLocation` after changing the size, and `gckVM_UpdateLocation` takes the same `rangeLinkMutex`, rereads `start/size/pageLocation` under the lock, performs the check/allocation/write in that critical section, and releases the lock on every exit.
-7. Clearing the cache is an intentional trade-off: the existing node-list lookup can rebuild correct information, so a cross-structure “preserve and move entries” change is unnecessary. The document must state that this is a local performance cost, not a functional guarantee beyond the supplied verification.
-
-For a different incident, substitute its own object, arithmetic, lock, and validation. Never copy these function names or numbers merely because the error category sounds similar.
-
+例如历史记录仅支持“用户提供的本轮复现用例 22/22 通过”。若其他用例失败，单独记录，并说明与本故障的关系是否已查明。对没有运行的检查给出命令、判据和所需材料，在正文、图和摘要中保留同一验证范围。
